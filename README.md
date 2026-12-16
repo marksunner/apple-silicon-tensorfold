@@ -1,8 +1,10 @@
-# DeepSeek-V4.1-Flash-1017 on Apple Silicon with TensorFold Metal: a working v1.4.1 recipe
+# DeepSeek-V4.1-Flash on Apple Silicon with TensorFold Metal: a working v1.4.1 recipe
 
-Running `DeepSeek-V4.1-Flash-1017` on Apple Silicon through TensorFold's Metal backend is now a real, working path: text, tool calls and image input all serve from one binary. This post is the recipe I used to move from v1.3.2 to v1.4.1. It includes one compile failure in the v1.4.1 tag that the docs do not mention yet, and two traps around reasoning effort that cost me real time.
+Running `DeepSeek-V4.1-Flash` on Apple Silicon through TensorFold's Metal backend is now a real, working path: text, tool calls and image input all serve from one binary. I wrote this against the `1017` checkpoint and have since verified the same binary and flags with `1214`. This post is the recipe I used to move from v1.3.2 to v1.4.1. It includes one compile failure in the v1.4.1 tag that the docs do not mention yet, and two traps around reasoning effort that cost me real time.
 
 I am a TensorFold user, not a maintainer. Everything below is what I ran and saw on my own machine.
+
+**Moving an existing `1017` server to `1214`?** See [docs/upgrade-1017-to-1214.md](docs/upgrade-1017-to-1214.md). No rebuild is needed, but the Engram tables must be repacked and the server will not tell your clients that the model id changed.
 
 ## What you need
 
@@ -123,7 +125,7 @@ So `xhigh` silently gives you the same budget as `high`. Nothing errors and noth
 
 I confirmed the `xhigh` = `high` equivalence with fixed-seed requests on an earlier build (byte-identical replies for `high` and `xhigh`, a different one for `max`), and the changelog says the same. On v1.4.1 I re-checked `max` against `high` but not `xhigh` itself, so run the probe below on your own build.
 
-Be aware that `max` spends noticeably more thinking tokens: a one-sentence image description cost me several hundred reasoning tokens. Thinking and answer share `max_tokens`, so leave headroom.
+Be aware that `max` spends noticeably more thinking tokens: a one-sentence image description cost me several hundred reasoning tokens. Thinking and answer share `max_tokens`, so leave headroom: if the budget runs out during thinking, the reply comes back with an empty `content` and `finish_reason: "length"`, which looks like a broken model and is not.
 
 ## Verifying the change
 
