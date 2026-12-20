@@ -1,0 +1,204 @@
+LOCAL PATCH, NOT UPSTREAM, NOT FOR MERGE. The Metal non-BOS router guard for DeepSeek-V4.1-Flash-1214.
+Written against TensorFold v1.4.1 (Metal, deepseek_v41 family) with upstream commit 04cd807bb on top.
+It does not apply to 1.4.7 (the boot.zig hunk fails). It hard-codes the 22-expert table from sgl-project/sglang#58929.
+Off unless the server is started with TF_DS_NON_BOS_GUARD=1. How to apply and test: docs/non-bos-router-guard.md
+
+diff --git a/zig/kernels/metal/deepseek_v41/route.metal b/zig/kernels/metal/deepseek_v41/route.metal
+index 00471760d..bb6b71900 100644
+--- a/zig/kernels/metal/deepseek_v41/route.metal
++++ b/zig/kernels/metal/deepseek_v41/route.metal
+@@ -19,6 +19,13 @@ inline float tf_dsv41_softplus(float z) {
+     return metal::precise::log(1.0f + e);
+ }
+ 
++// TF_DS_NON_BOS_GUARD (local port of CUDA patch 0027): a row's routing bias by its flag byte. Bit 0: an image
++// position (BIAS_VL). Bit 1: the row at position 0 of a guarded boot, where each bias is a [guarded][checkpoint's own]
++// pair of TF_DSV41_E values: that row reads the second half. Without the guard the byte is 0 or 1, as before.
++inline const device float* tf_dsv41_bias(const device float* b, const device float* bvl, uchar m) {
++    return ((m & 1) != 0 ? bvl : b) + ((m & 2) != 0 ? TF_DSV41_E : 0);
++}
++
+ // A candidate beats the incumbent when its key is larger, or the keys tie and its id is lower; NaN keys never win.
+ inline bool tf_dsv41_better(float as, int ai, float bs, int bi) {
+     if (ai >= TF_DSV41_E) return false;
+@@ -45,7 +52,7 @@ struct Dsv41RouteArgs {
+                                       uint lane [[thread_index_in_simdgroup]]) {
+     const int r = int(row);
+     if (r >= a.rows || a.topk > TF_DSV41_TOPK) return;
+-    const device float* bias = IMAGE[r] != 0 ? BIAS_VL : BIAS;
++    const device float* bias = tf_dsv41_bias(BIAS, BIAS_VL, IMAGE[r]);
+     float s[TF_DSV41_PER], ch[TF_DSV41_PER];
+     int eid[TF_DSV41_PER];
+     for (int j = 0; j < TF_DSV41_PER; j++) {
+@@ -142,7 +149,7 @@ inline void tf_dsv41_route_plan_body(const device float* LOGITS, const device fl
+         const bool live = rg < TF_DSV41_RAT && r < a.rows && r < 16;
+         // the simdgroup's top-k by rank among its 64 experts (lane l holds 64 sr + l and + 32); empty slots hold none
+         if (live) {
+-            const device float* bias = IMAGE[r] != 0 ? BIAS_VL : BIAS;
++            const device float* bias = tf_dsv41_bias(BIAS, BIAS_VL, IMAGE[r]);
+             float s[2], key[2];
+             bool real[2];
+             int id[2];
+@@ -200,7 +207,7 @@ inline void tf_dsv41_route_plan_body(const device float* LOGITS, const device fl
+         }
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+         if (live && tr == 0) {
+-            const device float* bias = IMAGE[r] != 0 ? BIAS_VL : BIAS;
++            const device float* bias = tf_dsv41_bias(BIAS, BIAS_VL, IMAGE[r]);
+             float w[TF_DSV41_TOPK];
+             for (int k = 0; k < topk; k++) {
+                 const Dsv41Cand q = m.picked[rg][k];
+@@ -451,7 +458,7 @@ struct Dsv41PlanTg256 {
+     const int nrows = min(a.rows, 64);
+     // One simdgroup per row routes 8 rows in parallel per pass with zero barriers during top-k.
+     for (int r = int(sg); r < nrows; r += 8) {
+-        const device float* bias = IMAGE[r] != 0 ? BIAS_VL : BIAS;
++        const device float* bias = tf_dsv41_bias(BIAS, BIAS_VL, IMAGE[r]);
+         float s[TF_DSV41_PER], key[TF_DSV41_PER];
+         int eid[TF_DSV41_PER];
+         for (int j = 0; j < TF_DSV41_PER; ++j) {
+diff --git a/zig/src/families/deepseek_v41/metal/boot.zig b/zig/src/families/deepseek_v41/metal/boot.zig
+index 9de2b44c9..12d0a7b30 100644
+--- a/zig/src/families/deepseek_v41/metal/boot.zig
++++ b/zig/src/families/deepseek_v41/metal/boot.zig
+@@ -23,6 +23,7 @@ const eh = host.engram_host;
+ const er = host.engram_rows;
+ const environment = @import("sys").environment;
+ const Allocator = std.mem.Allocator;
++const glue_Ref = pipelines.glue.Ref;
+ 
+ /// The drafts of a pass after a window that verified the checkpoint's whole block (TF_DSV41_DSPARK_BLOCK's default).
+ pub const default_block = 7;
+@@ -82,6 +83,8 @@ pub const Boot = struct {
+     rows: ?*er.Rows = null,
+     kit: ?vision.Kit = null,
+     vw: ?vw.Weights = null,
++    /// TF_DS_NON_BOS_GUARD=1: every layer's [guarded][own] routing bias pairs (nonBosGuard)
++    guard: ?mtl.Buffer = null,
+ 
+     /// The checkpoint in `dir` loaded and served by a `serve.Metal` (the caller's `serve_lanes.Served` closes it).
+     pub fn open(a: Allocator, io: std.Io, dir: []const u8, o: Options) !*serve.Metal {
+@@ -94,6 +97,7 @@ pub const Boot = struct {
+         b.rows = null;
+         b.kit = null;
+         b.vw = null;
++        b.guard = null;
+         b.c = try readConfig(a, io, dir, o.small);
+         const c = &b.c;
+         const blocks = try blocksOf(c.dspark_block);
+@@ -125,6 +129,8 @@ pub const Boot = struct {
+         errdefer if (b.ds) |*w| w.deinit();
+         try b.loadVision(io, dir, &pack, o);
+         errdefer b.closeVision();
++        try b.nonBosGuard();
++        errdefer b.closeGuard();
+         b.tables = try rope.Tables.init(b.device, c, limit);
+         errdefer b.tables.deinit();
+         b.s = try scratch.Scratch.init(b.device, c, limit);
+@@ -159,6 +165,75 @@ pub const Boot = struct {
+         std.log.info("dsv41 metal: vision tower on ({d} blocks of {d}, patches of {d}, up to {d} tokens an image)", .{ cfg.layers, cfg.dim, cfg.patch, cfg.max_tokens });
+     }
+ 
++    /// TF_DS_NON_BOS_GUARD=1 (opt-in, off by default; DeepSeek-V4.1-Flash-1214 only): the non-BOS MoE router guard of
++    /// sgl-project/sglang#58929, the Metal port of the CUDA recipe's zig/patches/0027.
++    /// 1214's weights carry a chain of BOS massive-activation experts in layers 15..37; on short prompts a non-BOS row
++    /// is sometimes routed into it and the reply collapses towards the start of a document ("Hi" -> "Hello! How can\n
++    /// can I help you today?"). Every layer's routing bias (and image bias) becomes a pair [guarded][own]: the first
++    /// half has the layer's BOS-spine experts at -10000 (22 experts in 19 layers; L36 E370 is not one of them) and is
++    /// what every row reads; the second half is the checkpoint's own bias, read by the row at position 0 alone
++    /// (prompt.zig sets its flag bit 1, route.metal's tf_dsv41_bias reads it; a decode round's rows are never at
++    /// position 0). The draft blocks keep their own weights. Only this checkpoint's shape is accepted; do not
++    /// set it for another checkpoint (1017 has no such chain).
++    fn nonBosGuard(b: *Boot) !void {
++        const raw = @import("sys").getenv("TF_DS_NON_BOS_GUARD") orelse return;
++        const text = std.mem.trim(u8, raw, " \t\r\n");
++        if (text.len == 0 or std.mem.eql(u8, text, "0")) return;
++        if (!std.mem.eql(u8, text, "1")) {
++            std.log.err("dsv41 metal: TF_DS_NON_BOS_GUARD takes 0 or 1, not '{s}'", .{text});
++            return error.BadNonBosGuard;
++        }
++        const G = struct { l: usize, e: []const usize };
++        const table = [_]G{
++            .{ .l = 15, .e = &.{355} },       .{ .l = 16, .e = &.{3} },   .{ .l = 18, .e = &.{147} },
++            .{ .l = 20, .e = &.{180} },       .{ .l = 21, .e = &.{320} }, .{ .l = 22, .e = &.{121} },
++            .{ .l = 23, .e = &.{268} },       .{ .l = 24, .e = &.{339} }, .{ .l = 25, .e = &.{244} },
++            .{ .l = 26, .e = &.{170} },       .{ .l = 27, .e = &.{223} }, .{ .l = 28, .e = &.{7} },
++            .{ .l = 29, .e = &.{ 18, 243 } }, .{ .l = 30, .e = &.{50} },  .{ .l = 31, .e = &.{370} },
++            .{ .l = 33, .e = &.{332} },       .{ .l = 34, .e = &.{344} }, .{ .l = 35, .e = &.{ 282, 316, 364 } },
++            .{ .l = 37, .e = &.{290} },
++        };
++        const ne: usize = b.c.experts;
++        const layers = b.w.layers;
++        if (layers.len != 40 or ne != 384) {
++            std.log.err("dsv41 metal: TF_DS_NON_BOS_GUARD=1 is for DeepSeek-V4.1-Flash-1214 (40 layers, 384 experts); this checkpoint has {d} and {d}", .{ layers.len, ne });
++            return error.NonBosGuardNotThisCheckpoint;
++        }
++        const pair = 2 * ne * 4; // a bias pair's bytes
++        const buf = try b.device.buffer(layers.len * 2 * pair, mtl.ResourceOptions.shared);
++        errdefer buf.deinit();
++        const bytes = buf.contents()[0 .. layers.len * 2 * pair];
++        @memset(bytes, 0);
++        var masked: usize = 0;
++        var pairs: usize = 0;
++        for (layers, 0..) |*lay, li| {
++            for ([_]bool{ false, true }) |vl| {
++                const src: glue_Ref = if (vl) (lay.gate_bvl orelse continue) else lay.gate_b;
++                const off = (li * 2 + @intFromBool(vl)) * pair;
++                const own = src.buf.contents()[src.off..][0 .. ne * 4];
++                @memcpy(bytes[off..][0 .. ne * 4], own);
++                @memcpy(bytes[off + ne * 4 ..][0 .. ne * 4], own);
++                for (table) |g| if (g.l == li) for (g.e) |x| {
++                    const v: f32 = -10000.0;
++                    @memcpy(bytes[off + x * 4 ..][0..4], std.mem.asBytes(&v));
++                    if (!vl) masked += 1;
++                };
++                const r: glue_Ref = .{ .buf = buf, .off = off };
++                if (vl) lay.gate_bvl = r else lay.gate_b = r;
++                pairs += 1;
++            }
++        }
++        b.guard = buf;
++        @import("prompt.zig").non_bos_guard = true;
++        std.log.info("dsv41 metal: non_bos_guard on: {d} BOS-spine experts masked in {d} layers for rows past position 0 ({d} bias pairs, TF_DS_NON_BOS_GUARD=1)", .{ masked, table.len, pairs });
++    }
++
++    fn closeGuard(b: *Boot) void {
++        if (b.guard) |g| g.deinit();
++        b.guard = null;
++        @import("prompt.zig").non_bos_guard = false;
++    }
++
+     fn closeVision(b: *Boot) void {
+         if (b.vw) |*w| w.deinit();
+         if (b.kit) |*k| k.deinit();
+@@ -269,6 +344,7 @@ pub const Boot = struct {
+         b.tables.deinit();
+         if (b.ds) |*w| w.deinit();
+         b.closeVision();
++        b.closeGuard();
+         b.w.deinit();
+         b.p.deinit();
+         round_prof.forget();
+diff --git a/zig/src/families/deepseek_v41/metal/prompt.zig b/zig/src/families/deepseek_v41/metal/prompt.zig
+index 7e0c11122..1cc7937cc 100644
+--- a/zig/src/families/deepseek_v41/metal/prompt.zig
++++ b/zig/src/families/deepseek_v41/metal/prompt.zig
+@@ -28,6 +28,10 @@ const cv = ctx_.cv;
+ const plus = ctx_.plus;
+ const whole = ctx_.whole;
+ 
++/// TF_DS_NON_BOS_GUARD=1 (set by boot.zig's nonBosGuard): the row at position 0 carries flag bit 1, so the route
++/// kernels read the checkpoint's own bias for it (the second half of each layer's bias pair).
++pub var non_bos_guard: bool = false;
++
+ pub const Bufs = pb.Bufs;
+ pub const Tail = pb.Tail;
+ pub const Scratch = ps.Scratch;
+@@ -431,6 +435,7 @@ pub const Prompt = struct {
+     fn imageFlags(p: *const Prompt, a: u32, b: u32) void {
+         const flags = p.s.bytes(p.s.image, b - a);
+         if (p.images) |im| im.describe(a, b, flags) else @memset(flags, 0);
++        if (non_bos_guard and a == 0 and b > a) flags[0] |= 2;
+     }
+ 
+     /// The chunk's ids and Engram row ids; the first Engram layer's reads started for the chunk's first run of rows.

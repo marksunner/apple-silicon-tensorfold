@@ -4,9 +4,15 @@ This is a follow-up to the [v1.4.1 recipe](../README.md). It covers moving a wor
 
 Same disclaimer as before: I am a TensorFold user, not a maintainer. Everything below is what I ran and saw on my own machine.
 
+> **Status: historical record (updated 2026-12-20).** The move described here is done. The machine now serves `1214` with the non-BOS router guard, and `1017` has been deleted from it. The steps are kept as written because they are still the right steps for anyone making the same move. Three things changed after this guide was first written; read them before you follow it:
+>
+> 1. **`1214` has a fault that this guide's smoke test did not catch.** Replies to very short prompts are corrupted ("Hi" → `Hey! How can金 can I help you today?`). My smoke "all passed on the first try" and the fault was there the whole time. **After the swap in step 3, apply the guard:** [non-bos-router-guard.md](non-bos-router-guard.md). Do not call the upgrade finished until its six seeded "Hi" replies read clean.
+> 2. **"Same binary" is true for the swap only.** `1214` loads and serves on the unchanged v1.4.1 binary. Serving it *correctly* needs the guard patch, which is a rebuild.
+> 3. **`1017` is gone here, so the "Rollback" section below is no longer possible on this machine.** Going back would mean downloading about 475 GiB again and repacking Engram. See the note at the end of that section.
+
 ## TL;DR
 
-- **Same binary, same flags.** TensorFold v1.4.1 (with the build fix from the main recipe) serves `1214` unchanged, vision included.
+- **Same binary, same flags.** TensorFold v1.4.1 (with the build fix from the main recipe) serves `1214` unchanged, vision included. (Later finding: it serves, but short replies are corrupted until the [guard](non-bos-router-guard.md) is applied.)
 - **Three edits to the launch script:** the model path, `--name`, and the Engram directory.
 - **One Engram repack.** The packed Engram tables are per checkpoint. Pack `1214`'s into a *new* directory (about 95 s, about 203 GB).
 - **About two minutes of outage**, and that includes a full dry run. The machine holds one copy of the model at a time, so the dry run happens inside the outage.
@@ -106,6 +112,8 @@ sudo launchctl bootout system/$LABEL            # outage starts
 
 My smoke covered `/health` and `/v1/models`; text with thinking on and off; vision with PNG, JPEG and WebP (synthetic shapes and colours, plus an image containing a short line of rendered text) and a follow-up turn on the same image; tool calls (three parallel calls in one turn, then the tool-result round trip); and streaming. All passed on the first try.
 
+**Later finding: that smoke was too weak.** It had no very short prompt, it checked pass/fail and did not print replies for reading, and it sent no `seed`. `1214`'s short-prompt fault went straight through it. Add this to your smoke before you rely on it: "Hi" with thinking off and seeds 1 to 6, replies printed and read by a person. The exact loop is in [non-bos-router-guard.md, section 2](non-bos-router-guard.md#2-test-for-it-run-this-first-before-changing-anything).
+
 If the dry run is clean, stop it, make the three edits to the real launch script, and bring the service back:
 
 ```diff
@@ -165,10 +173,26 @@ This needs `$MODEL_1017` and `$ENGRAM_1017` exactly as they were, which is why n
 
 Once you are settled on `1214`, deleting `$MODEL_1017` and `$ENGRAM_1017` frees about 711 GB. **Never delete `$ENGRAM_1214`**: it looks like a build artefact in a scratch directory, and the live server reads it.
 
+**What I did in the end (2026-12-20).** After `1214` with the guard had passed every check, I deleted both `1017` directories and got 664 GiB back. The order I used, and would use again:
+
+```bash
+# 1. Prove the live server has nothing open under either directory. Expect no output.
+sudo lsof -nP -p $(lsof -nP -iTCP:$PORT -sTCP:LISTEN -t | head -1) | grep -e "$MODEL_1017" -e "$ENGRAM_1017"
+
+# 2. Look at what you are about to delete. Read the two paths. They must say 1017, not 1214.
+du -sh "$MODEL_1017" "$ENGRAM_1017"
+
+# 3. Delete, then prove the server is still fine.
+rm -rf "$MODEL_1017" "$ENGRAM_1017"
+curl -s $BASE_URL/health      # status ok, model id DeepSeek-V4.1-Flash-1214
+```
+
+Then run the six seeded "Hi" requests once more and read them. After this there is no local way back to `1017`; mark any saved rollback kit that points at it as unusable, so nobody tries it under stress.
+
 ## Not measured
 
 - Speed on long, agent-sized prompts with `1214`. Short smoke requests decoded in the same range as `1017`; that is not a benchmark.
-- Any quality comparison between `1017` and `1214`.
+- Any quality comparison between `1017` and `1214`, beyond the one difference found later: `1214` corrupts replies to short prompts and `1017` did not (see [non-bos-router-guard.md](non-bos-router-guard.md)).
 - The rollback, end to end.
 - What the server does when pointed at the other checkpoint's Engram tables.
 - Client agents' own end-to-end paths after the id change.
@@ -180,3 +204,4 @@ Once you are settled on `1214`, deleting `$MODEL_1017` and `$ENGRAM_1017` frees 
 3. One model fits in memory, so the dry run happens inside the outage. Script it in advance.
 4. After the swap, trust `/v1/models`. Requests naming the old model still succeed.
 5. Budget about 711 GB of new disk, and double your estimate for the copy.
+6. Added later: `1214` needs the [non-BOS router guard](non-bos-router-guard.md). The upgrade is not finished until six seeded "Hi" replies read clean.

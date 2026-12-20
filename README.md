@@ -1,10 +1,29 @@
-# DeepSeek-V4.1-Flash on Apple Silicon with TensorFold Metal: a working v1.4.1 recipe
+# Running DeepSeek-V4.1-Flash-1214 on Apple Silicon with TensorFold Metal: a working v1.4.1 recipe, with the short-prompt guard
 
-Running `DeepSeek-V4.1-Flash` on Apple Silicon through TensorFold's Metal backend is now a real, working path: text, tool calls and image input all serve from one binary. I wrote this against the `1017` checkpoint and have since verified the same binary and flags with `1214`. This post is the recipe I used to move from v1.3.2 to v1.4.1. It includes one compile failure in the v1.4.1 tag that the docs do not mention yet, and two traps around reasoning effort that cost me real time.
+Running `DeepSeek-V4.1-Flash` on Apple Silicon through TensorFold's Metal backend is now a real, working path: text, tool calls and image input all serve from one binary. This post is the recipe I used to move from v1.3.2 to v1.4.1. It includes one compile failure in the v1.4.1 tag that the docs do not mention yet, two traps around reasoning effort that cost me real time, and one fault in the `1214` checkpoint itself that needs a small local engine patch.
 
 I am a TensorFold user, not a maintainer. Everything below is what I ran and saw on my own machine.
 
-**Moving an existing `1017` server to `1214`?** See [docs/upgrade-1017-to-1214.md](docs/upgrade-1017-to-1214.md). No rebuild is needed, but the Engram tables must be repacked and the server will not tell your clients that the model id changed.
+## Current state (2026-12-20)
+
+This is what the machine serves today. Everything else in this repo explains how it got here.
+
+| | |
+|---|---|
+| Checkpoint | `DeepSeek-V4.1-Flash-1214` (official `deepseek-ai` `fp8` release) |
+| Engine | TensorFold v1.4.1, Metal backend, built from source |
+| Local patch 1 | upstream commit `04cd807bb`, so the tag compiles (see "The headline" below) |
+| Local patch 2 | the position-0 non-BOS router guard, [patches/0027-metal-non-bos-router-guard.patch](patches/0027-metal-non-bos-router-guard.patch) |
+| Switch for the guard | `export TF_DS_NON_BOS_GUARD=1` in the launch script |
+| `1017` | no longer on the machine (deleted after `1214` with the guard was verified) |
+
+Three things to know before you read on:
+
+1. **`1214` without the guard corrupts replies to short prompts.** "Hi" comes back as `Hey! How can金 can I help you today?`. The fault is in the checkpoint's weights, not in TensorFold and not in your settings. `/health` stays ok and ordinary smoke tests pass. Read [docs/non-bos-router-guard.md](docs/non-bos-router-guard.md): what the fault is, the fix, how to apply it, how to test it.
+2. **The guard is a local patch. It disappears silently when you upgrade or rebuild TensorFold without it.** The `export` line stays in your launch script and does nothing. No error is shown. After every engine change, run the check in ["Is the guard still on?"](#is-the-guard-still-on) below.
+3. **This recipe was first written against the `1017` checkpoint.** The build, the vision pins and the reasoning-effort traps are the same for `1214`. How the machine moved from `1017` to `1214` is kept as a historical record in [docs/upgrade-1017-to-1214.md](docs/upgrade-1017-to-1214.md).
+
+Reading order for a new machine: this page (build and serve), then [docs/non-bos-router-guard.md](docs/non-bos-router-guard.md) (apply the guard before you trust any reply).
 
 ## What you need
 
@@ -13,7 +32,7 @@ I am a TensorFold user, not a maintainer. Everything below is what I ran and saw
 - **The official `deepseek-ai` checkpoint.** The Metal DeepSeek engine admits only the `fp8` release format; repacked quantised variants are refused.
 - `TF_EXPERIMENTAL=deepseek` set both when you build and when you serve.
 
-Placeholders used below: `$TF_SRC` is your TensorFold checkout, `$STAGE` is an empty staging directory, `$DEPS` is a private prefix for the decoder libraries, `$BASE_URL` is wherever your server listens.
+Placeholders used below: `$TF_SRC` is your TensorFold checkout, `$STAGE` is an empty staging directory, `$DEPS` is a private prefix for the decoder libraries, `$BASE_URL` is wherever your server listens (for example `http://localhost:PORT`), `$SERVE_LOG` is the file your launch script sends the server's log output to. Set them in your shell before you paste a command; none of them is set for you.
 
 ## The headline: the v1.4.1 tag does not compile for Metal
 
@@ -133,8 +152,10 @@ Be aware that `max` spends noticeably more thinking tokens: a one-sentence image
 
 ```bash
 curl -s $BASE_URL/health      # expect "version": "1.4.1", "backend": "metal", "status": "ok"
-curl -s $BASE_URL/v1/models   # expect default_effort and vision as you configured them
+curl -s $BASE_URL/v1/models   # expect exactly one model id, DeepSeek-V4.1-Flash-1214, and default_effort and vision as you configured them
 ```
+
+Do not skip this because a chat request worked. The server answers a request for a model name it is not serving (HTTP 200, no warning), so a working reply does not tell you which checkpoint is loaded. Only `/health` and `/v1/models` do.
 
 Then two smokes.
 
@@ -142,7 +163,7 @@ Then two smokes.
 
 ```bash
 curl -s $BASE_URL/v1/chat/completions -H 'Content-Type: application/json' -d '{
-  "model": "DeepSeek-V4.1-Flash-1017",
+  "model": "DeepSeek-V4.1-Flash-1214",
   "messages": [{"role": "user", "content": "What is 17 * 23? Reply with just the number."}],
   "seed": 1234, "temperature": 0.7, "max_tokens": 2048
 }'
@@ -161,6 +182,44 @@ If your default really is `max`, the first two requests behave as one: the serve
 
 Use trivial test images (a red circle on white, a blue square on yellow) so a wrong answer is obvious. Testing the JPEG separately matters: PNG succeeding tells you nothing about whether the pinned decoder loaded.
 
+## Is the guard still on?
+
+Run this after every restart, after every TensorFold rebuild or upgrade, and whenever a short reply looks odd. It takes a minute. Details and the reasons are in [docs/non-bos-router-guard.md](docs/non-bos-router-guard.md).
+
+**Check 1: the boot line.** A guarded server prints one line at every start:
+
+```bash
+grep non_bos_guard $SERVE_LOG | tail -1
+```
+
+```
+2026-12-20T18:24:18.100Z info: dsv41 metal: non_bos_guard on: 22 BOS-spine experts masked in 19 layers for rows past position 0 (80 bias pairs, TF_DS_NON_BOS_GUARD=1)
+```
+
+Then get the start time of the server that is running now (log times are UTC; `$PORT` is the port it listens on):
+
+```bash
+TZ=UTC ps -o lstart= -p $(lsof -nP -iTCP:$PORT -sTCP:LISTEN -t | head -1)
+```
+
+- **Good:** the boot line is there, it says 22 experts in 19 layers, **and** its time is a few seconds after that start time.
+- **Bad:** no line, or the line is older than the start time. The guard is off, whatever your launch script says. Do not trust short replies until it is back.
+
+**Check 2: read six replies.** Send "Hi" with thinking off and seeds 1 to 6:
+
+```bash
+for s in 1 2 3 4 5 6; do
+  curl -s $BASE_URL/v1/chat/completions -H 'Content-Type: application/json' -d '{
+    "model": "DeepSeek-V4.1-Flash-1214",
+    "messages": [{"role": "user", "content": "Hi"}],
+    "seed": '$s', "temperature": 1.0, "max_tokens": 120,
+    "chat_template_kwargs": {"enable_thinking": false}
+  }' | python3 -c 'import json,sys; print(repr(json.load(sys.stdin)["choices"][0]["message"]["content"]))'
+done
+```
+
+Read all six lines yourself. Each must be a plain greeting such as `'Hey! How can I help you today?'`. A stray character, a doubled word, a tag or a newline after "How can" means the guard is off. The `seed` matters: without it the server returns the same reply every time, so six requests would be one sample.
+
 ## Still not there on Metal
 
 Structured output remains off on the Metal backend in v1.4.1 (`structures: false` in `/v1/models`); the 1.4.x work adds it for this model on CUDA only. `tool_choice` accepts `auto` and `none`; `required` is refused. Plain tool calling works.
@@ -173,3 +232,5 @@ Structured output remains off on the Metal backend in v1.4.1 (`structures: false
 4. Pin libjpeg-turbo 3.1.4.1 and libwebp 1.6.0 for JPEG/WebP.
 5. Ignore `serve --help`; read `/v1/models`.
 6. `max` is the top effort level. `xhigh` is `high`.
+7. `1214` needs the non-BOS router guard: apply the patch, set `TF_DS_NON_BOS_GUARD=1`, read six seeded "Hi" replies.
+8. The guard is local. After every engine change, look for the `non_bos_guard on` boot line in the serve log.
